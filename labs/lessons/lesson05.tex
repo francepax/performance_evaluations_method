@@ -1,0 +1,497 @@
+% !TEX root = ../main.tex
+\section{Simulation analysis and advanced OMNeT++ (from the slides)}
+
+So far we know how to build a simulator and how to write a simple model in OMNeT++. This is not enough to obtain credible results: we also need to decide what to measure, how to organize the whole study and how to analyze the output. This part covers the remaining slides of \s{2\_Simulation} (calendar queues, statistics collection, simulation workflow, output data analysis) and of \s{3\_OMNeT++} (compound modules, custom messages, multiple RNGs, debugging), with some results from the notes on data analysis that we need to compute confidence intervals.
+
+\subsection{Calendar queues}
+
+In Lesson 01 we saw the min-heap as an implementation of the event queue. Deleting an event from a min-heap costs $O(n)$, because we first have to find it: if we need frequent deletions, a min-heap is not the right choice. The other data structure we mentioned is the calendar queue.
+
+\begin{definition}[Calendar queue]
+A \g{calendar queue} is an array of $M$ \g{buckets}, each one a list of events sorted by firing time. All buckets have the same width $\delta$. An event with firing time $t$ is placed in bucket
+\[
+i = \left\lfloor \frac{t}{\delta} \right\rfloor \bmod M.
+\]
+\end{definition}
+
+The idea is a calendar: buckets are the days and events are the appointments. One cycle over the $M$ buckets is a \s{year} of length $M\delta$, so the same bucket can contain events of different years. We keep a year counter $j$: if the firing time of the first event of the current bucket is $\ge j M \delta$, that event belongs to a later year and we move to the next bucket; otherwise it is the next event to be executed.
+
+\begin{example}
+With $\delta = 10$ and $M = 8$, a year lasts 80 time units. The events 23 and 109 both end up in bucket 2, because $\lfloor 23/10 \rfloor \bmod 8 = 2$ and $\lfloor 109/10 \rfloor \bmod 8 = 10 \bmod 8 = 2$. When the scheduler reaches bucket 2 in the first year it executes 23, and 109 waits for the next cycle. Similarly, event 84 is in bucket 0, but it is skipped in the first year because $84 \ge 80$.
+\end{example}
+
+If events are evenly distributed and there are not many consecutive empty buckets, finding the next event is cheap and each bucket holds only a few events to sort. In the worst case all events are in the same bucket and we also cycle through $M$ empty buckets, so the cost is $O(n + M)$, or $O(\log n + M)$ if each bucket is a min-heap. In a simulator we care about the \s{average} cost, because we want to minimize the total running time; the worst case matters in real-time systems, where we must guarantee a maximum execution time. For large queues the calendar queue performs better than a min-heap.
+
+The efficiency depends on $\delta$ and $M$. They can be chosen statically, from the distribution of the time between the scheduling and the firing of events, or adjusted dynamically, e.g., doubling $M$ when the number of events is twice the number of buckets and halving it when it is half. Resizing requires moving the events to a new queue, either all at once (\s{freeze}: the simulation stops while we rebuild it) or gradually (new events go to the new queue while we keep extracting from the old one until it is empty).
+
+\subsection{Collecting statistics in the simulator}
+
+Once events are handled efficiently, we need to extract the measures of interest from them. The part of the simulator devoted to computing the measures of interest is called \g{statistics collection}. Suppose we want the average queueing delay
+\[
+D = \frac{1}{N} \sum_{i=1}^{N} delay_i, \qquad delay_i = departure\_time_i - arrival\_time_i .
+\]
+There are two extreme strategies:
+\begin{itemize}
+\item \g{Log files}: write all the events (arrivals, departures, \dots) on a file, then parse it offline (with Python, pandas, gawk, \dots) and compute $D$. Writing on disk is slow, but a complete log gives much more information: we can compute other quantities (e.g., the variance of the delay, the buffer occupancy, the jitter) without modifying the simulator and without running it again. It is also very useful during debugging.
+\item \g{Online computation}: store the arrival time of each packet, and at its departure add the delay to a running sum and increase a counter. At the end we compute $D$ = sum / counter. It is much faster, but we only get what we programmed the simulator for.
+\end{itemize}
+
+\begin{example}
+Online computation of $D$. The three chunks of code live in different event handlers:
+\begin{lstlisting}
+// packet i arrives
+arrival_t[i] = <get current time>;
+// packet i leaves
+sum_delay += <get current time> - arrival_t[i];
+served_pkts++;
+// simulation ends
+D = sum_delay / served_pkts;
+\end{lstlisting}
+\end{example}
+
+Anything in between is possible, e.g., logging only the delay of each packet. Event logging is mostly useful during debugging and should be disabled afterwards. In OMNeT++ the signal mechanism of Lesson 04 does the online computation for us: the \g{mean} recorder is the running sum, the \g{vector} recorder is a log.
+
+\subsubsection{Types of averages}
+
+Most metrics are averages, but there are different types of averages, each one requiring different data structures.
+
+\begin{definition}[Rate metric]
+Given $N$ samples $x_1, \dots, x_N$ collected during a time interval of length $\tau$,
+\[
+y = \frac{\sum_{i=1}^{N} x_i}{\tau}.
+\]
+\end{definition}
+For example, if $x_i$ is the size of the $i$-th packet served by a router, $y$ is its throughput in bytes/s. We only need the sum of the samples and the observation interval.
+
+\begin{definition}[Time-independent samples]
+Given $N$ samples $x_1, \dots, x_N$, their sample mean is
+\[
+y = \frac{\sum_{i=1}^{N} x_i}{N}.
+\]
+\end{definition}
+These samples are called \g{impulses}: they are meaningful at the moment they are generated, like the delay of a packet. If we move the time instant of an observation, $y$ does not change. We need the sum and the number of samples.
+
+\begin{definition}[Time-dependent samples]
+Given $N$ samples $(x_1, t_1), \dots, (x_N, t_N)$, where $x_i$ holds from $t_i$ to $t_{i+1}$, their mean is
+\[
+y = \frac{\sum_{i=1}^{N} x_i \, (t_{i+1} - t_i)}{\sum_{i=1}^{N} (t_{i+1} - t_i)} = \frac{\sum_{i=1}^{N} x_i \, (t_{i+1} - t_i)}{t_{N+1} - t_1}.
+\]
+\end{definition}
+These samples are called \g{levels}: they are meaningful until they change, like the length of a queue or the number of students in a classroom. It is a weighted average, where the weight of each sample is the time during which it holds. If $t_2$ becomes $t_2 + \delta$, then $y$ changes. We need every sample with its duration.
+
+\begin{remark}
+In our project the response time of a request is an impulse, so a plain mean is correct. The number of requests in the queue and the batch size in service are levels: their plain mean over the emitted samples is wrong, we need a time-weighted mean (in OMNeT++, the \g{timeavg} recorder).
+\end{remark}
+
+\subsubsection{Not only averages: distributions}
+
+Sometimes the mean is not enough, e.g., ``what is the 99th percentile of the delay?'' (the largest delay, ignoring the worst 1\% of cases). In this case we need to estimate the \s{distribution} of the metric. The PDF is a continuous function and we only have a finite number of samples, so we approximate it with a histogram:
+\begin{enumerate}
+\item decide the \g{range} of interest of the metric (e.g., $[0, 100]$\,ms if packets are discarded after 100\,ms);
+\item decide the \g{granularity} we can accept (e.g., 10\,ms);
+\item divide the range into equal-sized \g{bins} of that size;
+\item for each sample, add 1 to the corresponding bin, and keep a counter for the samples that overflow the range;
+\item at the end, divide each bin by the total number of samples to obtain an estimate of the PMF, and from it the CDF and the quantiles.
+\end{enumerate}
+If many samples end up in the overflow counter, the range was too small and we must start again. The size of the bins determines how the data look: too large bins hide the details (very different samples end up in the same bin), too small bins are mostly empty and say nothing about the shape of the PMF. Choosing range and granularity requires some knowledge of the system.
+
+If we only need the CDF or the quantiles, we do not need bins at all: we store all the samples in an array, sort them, and the $i$-th sorted sample $x_{(i)}$ has $F(x_{(i)}) = i/N$ (the ECDF).
+
+\subsection{The simulation workflow}
+
+A \g{simulation analysis} is not just writing a bug-free simulator: what we feed it as input and how we analyze its output are just as important. If we concentrate on the code and neglect the rest we are certain to fail. Simulation, like any engineering practice, has a \g{workflow}, i.e., a set of actions to be taken:
+\begin{enumerate}
+\item define the objectives and the performance indices;
+\item model the system and validate the model;
+\item define the factors;
+\item select the simulation tool;
+\item implement and verify the simulator;
+\item calibrate the simulator;
+\item design the experiments;
+\item run the simulations;
+\item collect and analyze the data.
+\end{enumerate}
+The steps are shown in sequence, but in practice we often go back (and sometimes forward): whenever something looks wrong at a given stage, we step back and fix it.
+
+\subsubsection{Objectives}
+
+We need a \g{SMART} objective:
+\begin{itemize}
+\item \g{Specific}: not vague, it must clearly identify what has to be done;
+\item \g{Measurable}: we can quantify it and tell when we are finished;
+\item \g{Achievable}: it can be done with the time, money and expertise we have;
+\item \g{Relevant}: it makes sense to pursue it;
+\item \g{Time-bound}: it has a clear deadline.
+\end{itemize}
+``I want to simulate the 5G network'' is not an objective: it fails all the requirements. Assessing the performance of web browsing and assessing the bit error rate on the same technology need completely different models and skills. Never start writing a simulator before knowing what we want to do with it.
+
+\begin{remark}
+In our project, ``evaluate the response time'' is not a SMART objective (the project rules say so explicitly). Something like ``determine, for each load and each value of $D$, the value of $K$ that minimizes the mean response time, and explain how the variability of $L$ changes this choice'' is.
+\end{remark}
+
+\subsubsection{Performance indices}
+
+Once we have a high-level objective, we translate it into measurable \g{performance indices}. They depend on the objectives, and they define the statistics that our simulator will produce. For example, if we want to show that our video-streaming protocol is ``better'' than DASH or HLS, we must say what better means, e.g., a higher end-to-end throughput and/or a lower latency.
+
+\subsubsection{Modeling}
+
+A \g{model} abstracts away some details of the real system, possibly with many sub-models (e.g., for a router: processing delay? input or output queueing? checksum?). The model must keep enough detail to meet the objectives. We should keep an \g{assumption document} stating which simplifications were made and why, and the open controversies for future review.
+
+\begin{remark}
+Beware of the folklore ``the more detailed the model, the more reliable it is''. Consider the processing delay of a base station. We can model it as a fixed value, as a random variable with some distribution, or with a detailed model of the internals (memory, bus, processors, caches). The detailed model needs detailed knowledge of parameters we usually do not have: wrong assumptions on them can miss the true result by orders of magnitude, while giving us the false certainty that the model is reliable because it is detailed. A higher-level model is also easier to upgrade: if a new base station comes out, we only change a mean value or a distribution.
+\end{remark}
+
+\subsubsection{Validation}
+
+\g{Validation} checks that the model correctly represents the system: are the assumptions reasonable? Does the same thing happen in the model and in the real system? If not, can we ignore the differences? There are three techniques, which can be used together:
+\begin{itemize}
+\item \g{expert intuition};
+\item \g{real system measurements};
+\item \g{theoretical results}.
+\end{itemize}
+We do a \g{preliminary validation} before writing any code (weak, because the model is just a document), and a \g{final validation} afterwards, checking the verified code against the system. Sometimes validation is impossible, e.g., for a completely new system with no theoretical results and no experts.
+
+\subsubsection{Factors}
+
+\g{Factors} are the degrees of freedom of the model that might affect the performance. They can be \s{quantitative} (number of users, queue size) or \s{qualitative} (traffic model, scheduling algorithm). Some can be changed in real life, others only in simulation (e.g., the number of base stations of an operator). A set of factor levels makes up part of a \g{scenario}. Knowing the factors also tells us what we cannot abstract away: if an algorithm is a factor, it must be modeled.
+
+\subsubsection{Tools}
+
+We can use a technology-specific simulator (OMNeT++ with INET, ns-3, \dots), customize an existing one, or write our own, using a simulation framework, a simulation-oriented language or a general-purpose language. The choice depends on cost, expertise, capabilities of the simulator and \s{analysis tools} available: a large part of the time is spent analyzing output data. A framework like OMNeT++ gives us the event queue, good RNGs, analysis and automation tools, and a precise programming paradigm.
+
+\subsubsection{Implementation}
+
+Coding must follow the best practices of software engineering. We should use \g{anti-bugging}: code that checks conditions that must always hold and raises an exception otherwise. For example:
+\begin{itemize}
+\item do all the probabilities sum to 1?
+\item is \#received $=$ \#sent $+$ \#dropped $+$ \#enqueued?
+\end{itemize}
+Exceptions are good news: they show a logical bug that would have silently altered our results.
+
+\subsubsection{Verification}
+
+\g{Verification} checks that the code correctly implements the model. It is different from validation:
+\begin{itemize}
+\item \g{verification}: the code implements the model, there are no logical bugs;
+\item \g{validation}: the model is a correct abstraction of the real system.
+\end{itemize}
+Verification is the hardest, longest and most boring part, and it is essential: in a normal program we know what is expected, while here we do not. The code is not ready when it stops crashing. Never start collecting results from an unverified simulator.
+
+Practical techniques:
+\begin{itemize}
+\item Start from a \s{trivial simplified case}, with deterministic inputs, so that results can be computed by hand. Then introduce complexity one step at a time (more hops, disturbance traffic, randomness, errors), so that we know where to look if something goes wrong.
+\item Re-create scenarios of other studies (simulative, analytical or measurement-based) and check that we get the same results.
+\item Use \g{incremental verification} (e.g., fingerprints): after modifying one part of the simulator, check that the unrelated parts behave exactly as before.
+\item \g{Structured walk-through} (rubber-duck debugging): explain the code line by line to someone else.
+\item Use \g{event traces} to see what the code actually does, and look for bugs in the statistics computation too, not only in the model.
+\item Use animations and graphs: odd behaviors are easier to spot.
+\end{itemize}
+
+Three tests are particularly useful:
+\begin{itemize}
+\item \g{Consistency test}: similar inputs must give similar outputs, e.g., one source at 100\,kbps must have the same effect as two sources at 50\,kbps.
+\item \g{Degeneracy test}: the system must work in extreme cases, e.g., zero error rate, zero propagation time, infinite queues, zero users.
+\item \g{Continuity test}: a small change in the input must not change the output wildly.
+\end{itemize}
+We must also check for non-monotonicity and mysterious behaviors (e.g., outliers), and explain them.
+
+\begin{example}
+Verification ideas for our project:
+\begin{itemize}
+\item deterministic inter-arrival times and lengths, $K = 1$: every response time can be computed by hand;
+\item degeneracy: $K = 1$ (no batching), $D = 0$ (no overhead), all lengths equal (no padding), very low load (every batch contains a single request, so $R \approx D + L/C$);
+\item consistency: with deterministic lengths, the same total token rate split differently between arrival rate and length should give similar utilizations;
+\item comparison with theoretical results (validation): with $K = 1$ and $D = 0$ the system is an M/M/1 queue when $L$ is exponential, so the mean response time must match the theoretical one;
+\item anti-bugging: the batch size is always between 1 and $K$, the queue is never negative, \#arrived $=$ \#completed $+$ \#queued $+$ \#in service.
+\end{itemize}
+\end{example}
+
+\subsubsection{Calibration}
+
+\g{Calibration} means tuning the parameters so that scenarios are realistic and consistent with the objectives. Some configuration variables are factors (we change them), others are parameters (we keep them constant): together they form the scenario. For example, to study inter-cell interference, one base station is useless and two may not be enough. Two parameters are common to all dynamic simulations and determine much of the credibility of a study: the \g{simulation duration} and the \g{warm-up period} (see \cref{sec:output-analysis}).
+
+\subsubsection{Experiment design}
+
+We must select the range of values (\g{levels}) of each factor, and remove the factors whose impact on the performance indices is negligible. With two factors of $n_1$ and $n_2$ levels we need $n_1 n_2$ experiments, so the number of experiments grows exponentially with the number of factors. On the other hand, factors may interact in unexpected ways. There are techniques such as the $2^k r$ \g{factorial analysis} to find at a reasonable cost which factors have the highest impact; otherwise we can only rely on our expertise.
+
+\begin{remark}
+From the notes on data analysis: with $k$ factors with $n_i$ levels each and $r$ replicas,
+\begin{itemize}
+\item \g{simple factor analysis} (vary one factor at a time) needs $r \bigl[1 + \sum_{i=1}^{k} (n_i - 1)\bigr]$ experiments, but it ignores interactions between factors;
+\item \g{full factorial analysis} needs $r \prod_{i=1}^{k} n_i$ experiments and shows all interactions;
+\item $2^k r$ \g{factorial analysis} uses only two levels per factor and fits $y = q_0 + q_A x_A + q_B x_B + q_{AB} x_A x_B + e$, with $x_A, x_B \in \{-1, +1\}$. The fraction of the total variation explained by each factor, $SS_A / SST$, tells which factors matter, and $SSE / SST$ (unexplained variation) must be small.
+\end{itemize}
+In our project the factors are few ($K$, $D$, load, distribution of $L$), so a full factorial design on a reasonable grid is feasible, and a $2^k r$ analysis can quantify how much of the response time is explained by each factor and by their interactions.
+\end{remark}
+
+\subsubsection{Running simulations}
+
+Running simulations takes time, so we think before running: is this the scenario we want? Are the parameters consistent? When running the real campaign, anti-bugging checks and trace logging can be disabled. Large campaigns can be sped up in two ways:
+\begin{itemize}
+\item \g{Parallel Discrete-Event Simulation (PDES)}: a single run is parallelized. This is a design choice: autonomous parts of the model run on different processors and coordinate through messages. Keeping a consistent notion of time is hard (deadlocks, rollbacks). It pays off only if modules do a lot of processing and interact little.
+\item \g{Multiple Replications In Parallel (MRIP)}: each run is an independent program, so we simply launch many of them at the same time on different cores or machines.
+\end{itemize}
+
+\subsubsection{Data collection and analysis}
+
+For large campaigns, we must record the exact conditions under which each output was obtained, otherwise the data become unrecoverable (the OMNeT++ output file names with \lstinline|${iterationvars}| and \lstinline|${repetition}| of Lesson 04 solve this problem). Then we extract the performance indices and show them as graphs and tables, combined with the factors. Our task is to generate \s{insight}, not numbers: nobody looks at more than 3--4 graphs in a presentation.
+
+\subsubsection{Why do simulation studies fail?}
+
+\begin{itemize}
+\item no SMART goals, inadequate time/cost estimates, wrong mix of skills;
+\item inadequate level of detail, incorrect assumptions, lack of validation and verification;
+\item mysterious results that go unexplained;
+\item unsound analysis of output data: bad RNGs or seeding, wrong assumption of IID outputs, mistaking the transient for the steady state, wrong ``mixing'' of multiple outputs.
+\end{itemize}
+
+\subsection{Output data analysis}
+\label{sec:output-analysis}
+
+The output of a simulation run is almost always random: if we repeat the run with different seeds, we get different results. It can be:
+\begin{itemize}
+\item a \g{random variable}, e.g., the throughput of TCP over a run;
+\item a \g{stochastic process}, e.g., the delays $D_1, D_2, \dots, D_n$ of consecutive packets in a run.
+\end{itemize}
+In the second case the samples are not IID, so most formulas from statistics cannot be applied directly. Running a single simulation is never enough.
+
+\subsubsection{Steady-state analysis}
+
+We are usually interested in what a system does \s{in the long run}, under normal operating conditions. Simulated models often reach a \g{steady state} after an initial \g{transient} (\g{warm-up period}). For example, if we start with an empty queue, the first packets see a very low delay, which is not representative of what a packet arriving after 1000\,s experiences. If we use all the samples, our results are biased by the initial conditions. So we need to estimate the length of the transient and to decide how long the ``long run'' must be.
+
+\begin{remark}
+Models often reach a steady state, real systems seldom do, because conditions change over time (routing, user mobility, \dots). Some models have no steady state at all: for example, if we want the time a routing protocol needs to converge, we are studying a transient by definition.
+\end{remark}
+
+\subsubsection{Estimating the warm-up period}
+
+Cutting the first 10\% of the simulation makes no sense: why not 20\% or 1\%? The correct approach is statistical:
+\begin{enumerate}
+\item run $N$ independent replicas of the same scenario, with different seeds ($N \approx 10$; three is way too small);
+\item consider the $j$-th sample $Y_j$ (e.g., the delay of the $j$-th packet) as a random variable, of which we have $N$ observations, and compute its mean across replicas $\E[Y_j]$;
+\item plot $\E[Y_j]$ for $j = 1, \dots, m$, possibly smoothed with a sliding-window average;
+\item find the index $j^*$ after which the values converge (around a value, not necessarily to the same value) and discard everything before it.
+\end{enumerate}
+A quicker but less accurate way is to plot all the replicas and see when they converge to similar values. If oscillations make it hard, we can look at when the running sample mean of each replica converges. Common sense also helps: if we know the time constants of the system, we can guess when it is in steady state.
+
+How we initialize the model affects the length of the transient. In the VoIP case study of the slides, all sources start in a talkspurt, so the number of active sources needs 3--4\,s to settle around its mean $0.65N$. Starting the sources at random times in $[0, 1]$ does not help, while starting each source in a talkspurt with probability equal to the activity ratio removes the transient completely.
+
+\subsubsection{Simulation duration}
+
+The simulation must be long enough to collect a statistically meaningful number of events in the steady state. For example, if we expect a packet loss probability of about $10^{-4}$, we need more than $10^4$ packets, possibly 100 times as many. Averages are computed over the simulation duration, after discarding the warm-up.
+
+In the VoIP case study, differences in throughput among users can come from interference (what we want to measure) or from different activity ratios of the sources (a nuisance). The solution is to measure the activity ratio of each source in $[t_0, t_1]$ for increasing $t_1$: its sample mean must converge to $\E[t_s] / (\E[t_s] + \E[t_{sil}])$ (otherwise there is a bug), and we stop when its sample variance is small enough and stops decreasing. In the example the mean is stable at 20\,s, but the standard deviation keeps decreasing until about 90\,s, so the simulation is run up to 100\,s.
+
+\begin{remark}
+Take-home lessons: always test models (yours and everyone else's) before using them, and do not overlook the transient and the simulation length. Most errors come from scenarios that would look wrong to anyone who cared to look.
+\end{remark}
+
+\subsubsection{Representativeness and IID samples}
+
+Never make inferences on the statistical properties of a stochastic system by looking at a single trajectory: the system may have two regimes with very different steady states, and a single run shows only one of them.
+
+Moreover, the points of a trajectory are never independent: the delay of packet $k$ is strongly positively correlated to the delay of packet $k-1$ (if a packet finds a long queue, the next one finds a similar queue). In general, the higher the resolution of a measurement, the more correlated consecutive observations are. To obtain IID samples there are two methods:
+\begin{itemize}
+\item \g{Independent replications}: run $n$ replicas of the same scenario with different seeds, discarding the transient in each of them. Each replica gives one sample (e.g., the mean delay of that run), and samples from different runs are independent.
+\item \g{Batch means}: run one long simulation and slice it into $n$ intervals, assuming they are independent (which is seldom true). We discard only one transient.
+\end{itemize}
+
+\begin{remark}
+If we use correlated samples as if they were IID, we use an inappropriately large $n$ and we underestimate the confidence interval. Independence can be checked with a lag plot or with the sample autocorrelation
+\[
+\hat{R}(j) = \frac{\frac{1}{n} \sum_{i=1}^{n-j} (X_i - \bar{X})(X_{i+j} - \bar{X})}{S^2},
+\]
+which should stay within $\pm z_{\alpha/2} / \sqrt{n}$ for all lags $j > 0$ (correlogram). This is how we can check that the batches of the batch means method are long enough.
+\end{remark}
+
+\subsubsection{Confidence intervals}
+
+Every statistic computed from a sample is a random variable, so its accuracy must always be reported with a \g{confidence interval} (CI). Without CIs we cannot say whether ``A is better than B'' or whether we were just lucky with the sample.
+
+\begin{definition}[Confidence interval]
+$[l, h]$ is a confidence interval for the parameter $\mu$ at level $1 - \alpha$ if $P\{l \le \mu \le h\} \ge 1 - \alpha$. The value $1 - \alpha$ is the \g{confidence level}.
+\end{definition}
+
+The CI is random, the parameter is a constant: if we compute the 95\% CI on 100 different samples, about 95 of them contain $\mu$.
+
+Given $n$ IID observations $X_1, \dots, X_n$ (e.g., the mean response time of each of $n$ independent replicas), with sample mean $\bar{X}$ and sample variance $S^2 = \frac{1}{n-1} \sum_{i=1}^{n} (X_i - \bar{X})^2$:
+\begin{itemize}
+\item if $n \ge 30$ and the population has finite variance, by the CLT $\frac{\bar{X} - \mu}{S/\sqrt{n}} \sim N(0,1)$, and the CI is
+\[
+\left[\bar{X} - z_{\alpha/2} \frac{S}{\sqrt{n}},\; \bar{X} + z_{\alpha/2} \frac{S}{\sqrt{n}}\right];
+\]
+\item if $n < 30$, the method works only if the $X_i$ are Normal (check with a QQ plot). Then $\frac{\bar{X} - \mu}{S/\sqrt{n}} \sim t_{n-1}$ (Student's T with $n-1$ degrees of freedom) and
+\[
+\left[\bar{X} - t_{\alpha/2,\,n-1} \frac{S}{\sqrt{n}},\; \bar{X} + t_{\alpha/2,\,n-1} \frac{S}{\sqrt{n}}\right].
+\]
+\end{itemize}
+
+\begin{remark}
+With independent replications, each $X_i$ is itself the mean of many samples of the same run, so it is approximately Normal by the CLT, and the Student's T interval can be used even with few replicas (e.g., 10--30).
+\end{remark}
+
+Good confidence levels are 90\%, 95\% or 98\%: the higher the level, the larger the interval. If the intervals are too large, we increase the number of replicas. To obtain a CI of relative half-width $r$ (e.g., 10\% of the mean), we need approximately
+\[
+n = \left(\frac{z_{\alpha/2}\, S}{r\, \bar{X}}\right)^2
+\]
+observations, using the current estimates of $\bar{X}$ and $S$. Beyond about 30 replicas there is little improvement. Near saturation the intervals can stay large, because delays vary greatly between replicas: we can only acknowledge it.
+
+\subsubsection{Comparing alternatives: paired experiments}
+
+When two systems $A$ and $B$ are fed with the same workloads (in simulation: the same seeds), we have \g{paired experiments}. We compute the difference $d_i = a_i - b_i$ for each pair and the CI of its mean: if the CI does not include 0, one system is better than the other at that confidence level, otherwise we cannot say. This is why \lstinline|seed-set = ${repetition}| is useful: the $i$-th repetition of every scenario sees the same random inputs, so different values of $K$ or $D$ can be compared with paired differences.
+
+\subsubsection{Displaying results}
+
+A table full of numbers explains nothing. Some guidelines for plots:
+\begin{itemize}
+\item \g{Chart type}: bar charts for categories and exact values, line charts for trends over a numeric variable (e.g., time or load), pie charts for part-to-whole, scatter plots for correlations between two numeric variables.
+\item A reasonable \s{number of curves} per plot, so that it stays readable.
+\item Use \s{color} only when it means something (categorical, diverging or sequential palettes), and also use different line types and markers, in case the plot is printed in grey scale.
+\item Always label the \s{axes} with their units, add a legend and a caption.
+\item Coherent \s{axis scales}: the vertical axis should start at zero (if not, say it clearly), and side-by-side charts should use the same scales.
+\item Draw \s{confidence intervals} whenever they are readable.
+\end{itemize}
+Finally, automate the analysis with scripts (Python with pandas, gnuplot, MATLAB, \dots): spreadsheets are fine for a quick plot, but not for repetitive work.
+
+\subsection{Advanced OMNeT++}
+
+We now go back to OMNeT++ and see the features we need to model slightly more complex systems: compound modules, custom messages and multiple random streams.
+
+\subsubsection{Compound modules}
+
+At a high level, a client and a server can be simple modules with an atomic behavior. If we open the box, each of them is made of components (browser, Wi-Fi interface, hard disk, \dots), each one with its own behavior. The nodes become \g{compound modules}, whose behavior is the composition of the behaviors of their submodules. A module, once developed, can be reused in many compound modules.
+
+\begin{lstlisting}
+module Pc {
+    parameters:
+        int cpuSpeed;
+        int monitorSize;
+    submodules:
+        hd: HardDisk;
+        wifi: Wifi;
+        explorer: Browser;
+    gates:
+        ...
+    connections:
+        ...
+}
+\end{lstlisting}
+
+Characteristics outside the scope of the study can be simple NED parameters (e.g., the monitor size). The \g{connections} section says how submodules are connected to each other and to the gates of the compound module. A compound module has no behavior, so its gates are connected directly to the gates of the submodules:
+\begin{lstlisting}
+module C {
+    gates:
+        output out;
+    submodules:
+        a: A;
+        b: B;
+    connections:
+        out <-- a.out1;
+        a.out2 --> b.in;
+}
+\end{lstlisting}
+
+\subsubsection{Navigating the module hierarchy}
+
+From C++, \g{getParentModule()} returns a pointer to the parent, on which we can call public functions such as \g{par()}. \g{getSubmodule("name")} returns a submodule, and \g{findModuleByPath()} finds a module from its relative or absolute path. The result is a \g{cModule*}, which we cast to the right type with \g{check\_and\_cast<T*>()} (a \g{dynamic\_cast} that checks for errors).
+
+\begin{lstlisting}
+cModule* pc = getParentModule();
+int size = pc->par("monitorSize");
+cModule* hd = pc->getSubmodule("hd");
+\end{lstlisting}
+
+These functions also allow \g{cross-module calls}: a module calls a method of another module without exchanging messages, e.g., to ask an ``oracle'' module that knows everything, when the real discovery procedure is not part of our study. They must be used with caution: they bypass the event mechanism and the message ownership, so a module could modify the data of another one. Use them only through getters and setters. Similarly, for wireless communications we can send a message directly to an input gate declared with \lstinline|@directIn|, using \g{sendDirect()}, without connections.
+
+\subsubsection{Structuring the code}
+
+\g{handleMessage()} is called for every message, so it can quickly grow to hundreds of lines. It is better to check the message type and call a separate function for each type. Unexpected messages must raise an exception: OMNeT++ can put a breakpoint automatically when an exception occurs.
+
+\begin{lstlisting}
+void Txc::handleMessage(cMessage* msg) {
+    if (msg->isName("tictocMsg"))
+        handleTictocMsg(msg);
+    else if (msg->isName("beep"))
+        handleTimer(msg);
+    else
+        throw cRuntimeError("Unrecognized message type");
+}
+\end{lstlisting}
+
+Small functions also make inheritance easier, because a subclass only redefines the functions it needs.
+
+\subsubsection{Multi-stage initialization}
+
+If a module needs, during \g{initialize()}, a value computed by another module in its own \g{initialize()}, the result depends on the order of initialization. OMNeT++ can call the initialization in several \g{stages}: we redefine exactly these two functions
+\begin{lstlisting}
+virtual void initialize(int stage);
+virtual int numInitStages() const { return 2; }
+\end{lstlisting}
+and \g{initialize(stage)} is called with increasing values of \g{stage}. For example, each disk computes its free space in stage 0, and the web server reads them in stage 1.
+
+\subsubsection{NED inheritance}
+
+A NED module can \g{extend} another one, inheriting its gates and parameters and fixing some values, e.g., \lstinline|simple Tic extends Txc { parameters: sendMsgOnInit = true; }|. This is less error-prone than setting the parameter for each module in the INI file. The C++ classes can be extended in the usual way; by default the derived NED type inherits the C++ class of its base, so to use a new class we must write \lstinline|@class(Tic)|.
+
+\subsubsection{Custom messages}
+
+Messages can carry data from the source to the destination. Instead of extending \g{cMessage} by hand, we write a \g{.msg} file (same syntax as NED):
+\begin{lstlisting}
+message MyMessage {
+    char source;
+    int type;
+}
+\end{lstlisting}
+At build time OMNeT++ generates \g{MyMessage\_m.h} and \g{MyMessage\_m.cc}, with a class derived from \g{cMessage} and a getter and a setter for each field.
+
+\begin{lstlisting}
+#include "MyMessage_m.h"
+// in module A
+MyMessage* msg = new MyMessage("name");
+msg->setSource('A');
+// in handleMessage() of module B
+MyMessage* m = check_and_cast<MyMessage*>(msg);
+char source = m->getSource();
+\end{lstlisting}
+
+\g{handleMessage()} always receives a \g{cMessage*}, so we must cast it before accessing the fields. To model network packets we use the keyword \g{packet}: the class extends \g{cPacket}, which adds length, bit error flag and encapsulation.
+
+\begin{remark}
+In our project each request is a custom message carrying its length $L$. Its creation time (\g{getCreationTime()}) or an explicit arrival-time field gives the response time at the end of the batch. The waiting requests can be stored in a \g{cQueue}, a container of OMNeT++ objects with FIFO insertion and extraction (Lab 5, exercise 3).
+\end{remark}
+
+\subsubsection{Multiple RNG instances}
+
+By default \lstinline|seed-set = ${runnumber}|, so each run has different seeds. With \lstinline|seed-set = ${repetition}| the $i$-th repetition of every scenario uses the same seeds.
+
+OMNeT++ has a configurable number of \g{physical RNGs} (one by default). Each module has its own \g{local RNGs}, and each local RNG is mapped to a physical one; by default all local RNGs are mapped to the same physical RNG. This indirection makes the model independent of the number of physical RNGs.
+
+\begin{example}
+A node generates packets with random size at random intervals. With the default configuration both variables draw from the same stream. To give each one its own stream:
+\begin{lstlisting}
+num-rngs = 2
+**.node.rng-0 = 0
+**.node.rng-1 = 1
+\end{lstlisting}
+and in the code (or NED) the last argument selects the local RNG (local RNG 0 if not specified):
+\begin{lstlisting}
+size = uniform(s0, s1, 0);
+nextPacketTime = exponential(1/lambda, 1);
+\end{lstlisting}
+With two nodes, mapping \lstinline|**.node*.rng-0 = 0| and \lstinline|**.node*.rng-1 = 1| makes the nodes share the two streams; to give each node its own streams we need \lstinline|num-rngs = 4| and a different mapping per node (expressions such as \lstinline|ancestorIndex(0) * 3 + 1| save lines).
+\end{example}
+
+Multiple RNGs are needed when independent stochastic components must not affect each other's sequences, or when reproducibility across configuration changes matters. For example, when comparing different algorithms, an algorithm may change the order of random draws: with separate RNGs the differences in the results come from the algorithm, not from random fluctuations of the inputs.
+
+\begin{remark}
+In our project inter-arrival times $T$ and lengths $L$ must use two different RNGs. Otherwise, when we change the distribution of $L$ (exponential vs lognormal), the arrival sequence changes too, and the comparison between the two scenarios is no longer paired.
+\end{remark}
+
+\subsubsection{Debugging}
+
+There are three kinds of debugging:
+\begin{itemize}
+\item \g{Execution}: bad memory accesses, infinite loops. The OMNeT++ IDE is based on Eclipse, so we can use breakpoints (also conditional) and run the simulation in debug mode.
+\item \g{Behavioral}: is the code doing what the model in our mind does? We can watch the flow of messages in Qtenv, print logs with \g{EV}, and use vectors to find strange behaviors. A possible approach: a scalar looks weird $\to$ plot the vector to find when the strange behavior starts $\to$ read the log at that time. Scalars can be compared with theoretical values, when available.
+\item \g{Performance}: execution time, time spent in each function, calls per function, memory. \g{Valgrind} finds memory errors (leaks, segmentation faults); with \g{Callgrind} (visualized with \g{Kcachegrind}) it profiles the code; with \g{Massif} or \g{Heaptrack} it measures heap usage.
+\end{itemize}

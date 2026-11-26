@@ -1,0 +1,624 @@
+% !TEX root = ../main.tex
+\section{Lesson 04 --- 11/11/2026}
+
+\subsection{OMNeT++ basics}
+
+\g{OMNeT++} is a \s{discrete-event simulation framework}. It is not a simulator of something concrete: it gives us the infrastructure and the tools to write our own simulations. In the first lessons we saw what a simulator needs (event queue, statistical counters, random number generation, event handlers). OMNeT++ already provides all these building blocks, so we only have to write the model.
+
+Its main features are:
+\begin{itemize}
+\item It is \g{modular} and \g{object oriented}: models are assembled from reusable components called \s{modules}, which can be combined like LEGO blocks.
+\item It provides a complete \g{simulation library}: classes, functions and data structures that help us build the model.
+\item It has an Eclipse-based \g{IDE}, with a GUI and a command line interface. The IDE also offers debugging, statistics analysis and automated management of simulation campaigns.
+\item It is open source and free for academic use, and many extension libraries are available (e.g., Simu5G and Veins for 5G-connected vehicles).
+\end{itemize}
+
+\subsubsection{The modeling paradigm}
+
+Consider two very simple systems: a tin-can telephone (two cups connected by a string) and two computers communicating over the Internet. They look different, but they have the same structure:
+\begin{itemize}
+\item two \s{communicating nodes}, each with a computation time and a message length;
+\item one \s{communication channel}, with a delay and a loss probability.
+\end{itemize}
+Each node receives a packet from its peer, processes it and sends it back. More complex scenarios are built in the same way: communicating elements of various kinds, linked by connections with different characteristics.
+
+This is exactly the OMNeT++ paradigm: a system is a set of \g{modules} that exchange \g{messages} through \g{connections} linking their \g{gates}. Since OMNeT++ was born for networks, the system is called \g{network}, but nothing prevents us from modeling systems that are not networks.
+
+\subsubsection{Different things in different files}
+
+OMNeT++ separates the structure of a model, its behavior and the actual values of its parameters. Each of them is written in a different kind of file.
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+File & Defines & Content \\
+\midrule
+\g{NED} & Structure & modules, gates, connections, parameter definitions \\
+\g{C++} & Behavior & how a module reacts to (handles) events \\
+\g{INI} & Parametrization & the parameter values used to initialize the simulation \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\g{NED} (Network Description) is a declarative language: like HTML, it says \s{what} something is, not \s{how} it behaves. It supports inheritance and interfaces, and it lets us write parametric scenarios (e.g., rings or trees of variable size). A NED file can be edited both graphically and as text.
+
+The advantage of this separation is that we can change the topology without touching the code, and change the parameter values without touching (or recompiling) anything else.
+
+\subsection{Defining the structure (NED)}
+
+The entities that compose a network are:
+\begin{itemize}
+\item \g{Simple modules}: the basic building blocks. They are the only ones with a behavior.
+\item \g{Compound modules}: modules obtained by composing other modules (simple or compound).
+\item \g{Gates}: the input/output interfaces of a module.
+\item \g{Connections}: links between gates, which allow modules to exchange messages.
+\item \g{Network}: the top-level module of the simulation.
+\end{itemize}
+
+In the network we do not define the behavior or the actual parameters of the modules. We only say which entities compose it and how they are connected.
+
+\subsubsection{Simple module definition}
+
+The running example is the \s{TicToc} tutorial from the OMNeT++ website. We define a simple module called \g{Txc} with one input gate and one output gate.
+
+\begin{lstlisting}
+simple Txc
+{
+    gates:
+        input in;
+        output out;
+}
+\end{lstlisting}
+
+A gate can also be of type \g{inout}, which both sends and receives messages. This definition is a \s{type}, just like a C++ class: it does not create any module yet.
+
+\subsubsection{Network definition}
+
+To build a network we create two instances of \g{Txc} and we connect them.
+
+\begin{lstlisting}
+network Tictoc
+{
+    submodules:
+        tic: Txc;
+        toc: Txc;
+    connections:
+        tic.out --> { delay = 100ms; } --> toc.in;
+        tic.in <-- { delay = 100ms; } <-- toc.out;
+}
+\end{lstlisting}
+
+The steps are:
+\begin{enumerate}
+\item define the name of the network;
+\item list the submodules, each with a name (\g{tic}, \g{toc}) and a type (\g{Txc});
+\item connect the gates, using the dot notation to identify a gate inside a module. Connections can have their own characteristics, such as a delay.
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[>=Stealth, node distance=5cm,
+  mod/.style={draw, rounded corners, minimum width=1.8cm, minimum height=1.5cm}]
+\node[mod] (tic) {tic};
+\node[mod, right=of tic] (toc) {toc};
+\draw[->] ([yshift=3mm]tic.east) -- node[above, font=\small] {out $\to$ in, delay 100\,ms} ([yshift=3mm]toc.west);
+\draw[->] ([yshift=-3mm]toc.west) -- node[below, font=\small] {in $\leftarrow$ out, delay 100\,ms} ([yshift=-3mm]tic.east);
+\end{tikzpicture}
+\end{center}
+
+At this point the network is complete and we could already run the simulation, but it would do nothing: it is like having two football players standing still in the middle of the field. We still have to define the behavior of the modules.
+
+\subsection{Defining the behavior (C++)}
+
+A discrete-event simulation evolves following a \s{cause $\to$ effect} paradigm: an event occurs, the system does something, and this may create new events. In OMNeT++ this becomes:
+\begin{itemize}
+\item the \s{cause} is (almost always) the reception of a message by a module;
+\item the \s{effect} is the processing of that message, which may create new messages.
+\end{itemize}
+So defining how a module processes a message means defining its behavior.
+
+Each simple module must be associated with a C++ class that defines its behavior. Compound modules have no class: their behavior is the sum of the behaviors of the modules they contain. For the same reason a network has no behavior, since it is just the top-level compound module.
+
+\begin{remark}
+A compound module \s{can} be given a class with the \g{@class} property, but the manual says this should probably never be used. If we are tempted to add code to a compound module, we should put that code in a simple module and add it as a submodule.
+\end{remark}
+
+In the TicToc network we want \g{tic} and \g{toc} to bounce a message back and forth until the simulation ends, with \g{tic} talking first. The events and their effects are:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Event & Behavior \\
+\midrule
+Simulation starts & \g{tic} sends a message to \g{toc} \\
+\g{Txc} receives a message & \g{Txc} sends a reply \\
+(Max simulation time reached) & (the simulation terminates) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The maximum simulation time may not be set: in that case the simulation does not end unless we force it (e.g., with CTRL+C).
+
+It is clear who generates the ``message received'' event: the other module. The ``simulation starts'' event, instead, is generated automatically when a module is created, usually at the beginning of the simulation. So with $N$ modules we have $N$ ``simulation starts'' events, one per module, and each module executes its own behavior.
+
+\subsubsection{Event handlers}
+
+From the point of view of a module there are three types of events: its creation, the reception of a message and the end of the simulation. OMNeT++ gives us one function for each of them. These functions are called \g{event handlers} (similar to \g{onLoad} or \g{onClick} for DOM events in HTML).
+\begin{itemize}
+\item \g{initialize()}: called automatically after the module is created. It is used for the setup operations of the module.
+\item \g{handleMessage()}: called whenever the module receives a message. It usually identifies the type of the message, manages it and creates a new one.
+\item \g{finish()}: called automatically when the module is deleted from the simulation (usually at the end of the simulation, for all the modules). It is generally used to record statistics.
+\end{itemize}
+
+\subsubsection{Event management}
+
+Inside the handlers we can create new events with the following functions:
+\begin{itemize}
+\item \g{send()}: sends a message through an output gate, i.e., to the module connected to that gate.
+\item \g{scheduleAt()}: the module sends a message to itself. This is how we model something that must happen later in the same module (see \cref{sec:timers}).
+\item \g{cancelEvent()}: removes an event from the event queue. It is used to cancel a timer.
+\end{itemize}
+The net effect of both \g{send()} and \g{scheduleAt()} is the same: a new event with a given firing time is inserted in the event queue.
+
+\subsubsection{The module class}
+
+\begin{lstlisting}
+#include <omnetpp.h>
+
+class Txc : public cSimpleModule {
+  protected:
+    virtual void initialize();
+    virtual void handleMessage(cMessage *msg);
+    virtual void finish();
+};
+
+// Module class needs to be registered with OMNeT++
+Define_Module(Txc);
+\end{lstlisting}
+
+How does a \g{send()} in one module end up executing \g{handleMessage()} in another one? OMNeT++ does it for us, and this works because every module class inherits from \g{cSimpleModule}. If we create the module with the IDE commands, this skeleton is generated automatically.
+
+\g{Define\_Module} pairs the C++ class with the NED module that has the same name. It is a macro, so the compiler generates code from it: for this reason it must be placed in the \g{.cpp} file and not in the \g{.h} file.
+
+\begin{remark}
+The constructor and \g{initialize()} work at two different logical levels. The constructor deals with the C++ class: variable initialization, creation of data structures, etc. The \g{initialize()} function deals with the OMNeT++ module: reading parameters, creating messages, sending the first message, etc. This is the first example of the double nature of a module: a C++ class on one side and a NED module on the other.
+\end{remark}
+
+\subsubsection{initialize()}
+
+We use \g{initialize()} to create the first event: \g{tic} sends a message to \g{toc}.
+
+\begin{lstlisting}
+void Txc::initialize()
+{
+    if (strcmp("tic", getName()) == 0)
+    {
+        cMessage *msg = new cMessage("tictocMsg");
+        send(msg, "out");
+    }
+}
+\end{lstlisting}
+
+\g{getName()} is inherited from \g{cSimpleModule} and returns the name of the current module. Both \g{tic} and \g{toc} run this function, since they have the same class, but only \g{tic} enters the \g{if}. The message is a new object of type \g{cMessage}, and it is sent through the gate \g{out}, which is the gate name written in the NED file.
+
+Note that the code never mentions \g{toc}: the message is just sent out of a gate. This makes the model flexible, because we can define a new network where \g{tic} is connected to a different module without changing the C++ code.
+
+The firing time of the event created by \g{send()} depends on the connection. In our network the delay is 100\,ms, so the message arrives 100\,ms later. With a zero-delay connection the event has the same simulation time as the current one: it is still inserted in the event queue and it is handled after the current handler returns, without the simulation time advancing.
+
+\subsubsection{handleMessage()}
+
+\begin{lstlisting}
+void Txc::handleMessage(cMessage *msg)
+{
+    // check message type
+    [...]
+    // send message out
+    send(msg, "out");
+}
+\end{lstlisting}
+
+A module has a single \g{handleMessage()} for all the messages it receives, so the first thing to do is usually to check what kind of message arrived. Here there is only one type, so the check is not needed. In general we would write:
+
+\begin{lstlisting}
+if (msg->isName("tictocMsg"))
+{
+    // do stuff
+}
+\end{lstlisting}
+
+\subsection{Messages and events}
+
+\subsubsection{From a message to an event}
+
+When \g{tic} sends a message through \g{out}, OMNeT++ creates an event with:
+\begin{itemize}
+\item the reception time of the message at \g{toc} as \g{firing time} (arrival time);
+\item a \g{priority};
+\item the module \g{toc} as the entity that will handle it.
+\end{itemize}
+The event is inserted in the event queue. When the scheduler extracts it, i.e., when the simulated time is equal to the arrival time of the message, it executes the \g{handleMessage()} of the class of \g{toc}. These are the same fields of the event structure we saw in Lesson 01.
+
+\subsubsection{Message ownership}
+
+At C++ level \g{tic}, \g{toc} and the message are three objects. The message has an \g{owner} field, which tells where the message is at that moment of the simulation.
+\begin{itemize}
+\item When \g{send()} is invoked, the owner becomes the object that implements the event queue.
+\item When the simulation time reaches the arrival time, the owner becomes the destination module.
+\item With \g{scheduleAt()}, the message goes into the event queue and then comes back to the same module that scheduled it.
+\end{itemize}
+
+Ownership is associated with the ``right to delete'' an object. It is mostly used as a sanity check: we get an exception if a module tries to send or delete a message that it does not own. This will become important with cross-module calls.
+
+\subsubsection{Event scheduling}
+
+Events (messages) are stored in an event queue called \g{Future Event Set (FES)}, which by default is implemented as a binary heap (the min-heap of Lesson 01). The FES is accessed by an \g{event scheduler}, whose main operations are:
+\begin{itemize}
+\item \g{takeNextEvent()}: retrieves the next event from the FES.
+\item \g{executeEvent()}: by default it calls the \g{handleMessage()} of the module where the event occurs, i.e., the destination of the message.
+\end{itemize}
+
+Events are extracted in this order:
+\begin{enumerate}
+\item by arrival time: the earliest first;
+\item at the same time, the one with the highest priority;
+\item at the same priority, the one inserted earlier in the FES.
+\end{enumerate}
+
+The default scheduler executes the next event as soon as the previous one has completed, so the simulation runs as fast as possible. Both the FES and the scheduler can be replaced by extending the classes \g{cFutureEventSet} and \g{cScheduler}. Some alternatives are already available, such as real-time and emulation schedulers.
+
+\subsection{Timers}
+\label{sec:timers}
+
+Sometimes an event must happen after a certain amount of time, periodically or after a variable delay. For example, a node needs some \s{processing time} before replying. With a plain \g{send()} the reply would leave immediately.
+
+We model this with a \g{timer}: an event that fires on a simple module after a certain amount of time. A module creates a timer by sending a message to itself, called \g{self-message}. This answers the question of why a module would send a message to itself: it is the only way for it to be woken up later.
+
+\begin{lstlisting}
+class Txc : public cSimpleModule {
+  private:
+    cMessage *beep_;
+    cMessage *tictocMsg_;
+  ...
+};
+
+void Txc::initialize() {
+    if (strcmp("tic", getName()) == 0) {
+        cMessage* msg = new cMessage("tictocMsg");
+        send(msg, "out");
+    }
+    beep_ = new cMessage("beep");
+}
+\end{lstlisting}
+
+Each \g{Txc} module creates its own \g{beep} message, which is its timer. Only \g{tic} creates the \g{tictocMsg}, so there is a single instance of it in the whole simulation.
+
+\begin{lstlisting}
+void Txc::handleMessage(cMessage* msg) {
+    if (msg->isName("tictocMsg")) {
+        scheduleAt(simTime() + 10, beep_);
+        tictocMsg_ = msg;              // store msg for later transmission
+    }
+    else if (msg->isSelfMessage())     // same as: if (msg == beep_)
+        send(tictocMsg_, "out");
+}
+
+void Txc::finish() {
+    cancelEvent(beep_);                // or: cancelAndDelete(beep_);
+    delete beep_;
+}
+\end{lstlisting}
+
+Now the module handles two kinds of messages:
+\begin{itemize}
+\item When \g{tictocMsg} arrives, the module does not reply. It starts the timer and stores the pointer in \g{tictocMsg\_}, otherwise the reference to the message would be lost.
+\item When the timer expires, \g{handleMessage()} is called with \g{msg == beep\_} and the stored message is finally sent out.
+\end{itemize}
+
+The functions used are:
+\begin{itemize}
+\item \g{isName(str)}: member of \g{cMessage}, true if the name of the message is equal to the string.
+\item \g{isSelfMessage()}: member of \g{cMessage}, true if the message is a self-message, i.e., it was scheduled with \g{scheduleAt()}.
+\item \g{scheduleAt(time, msg)}: sends \g{msg} to the calling module. The message is received at the \s{absolute} time \g{time}, which is why we write \g{simTime() + 10}.
+\item \g{scheduleAfter(offset, msg)}: variant that takes a time offset starting from now.
+\end{itemize}
+
+In \g{finish()} we cancel the timer before deleting it, because it could still be in the event queue.
+
+\subsection{Parameters}
+
+\subsubsection{Defining parameters in NED}
+
+A module can have parameters, with an optional default value. The default is used when no actual value is given in the network NED file or in the INI file.
+
+\begin{lstlisting}
+simple Txc
+{
+    parameters:
+        double procTime @unit(s) = default(10s);
+    gates:
+        input in;
+        output out;
+}
+\end{lstlisting}
+
+\g{@unit(s)} declares the unit of measurement of the parameter. Values can then be written with multiples and submultiples of the unit, e.g., $0.1\,\text{s} = 100\,\text{ms}$.
+
+The actual value can be assigned where the module is instantiated:
+
+\begin{lstlisting}
+network Tictoc
+{
+    submodules:
+        tic: Txc
+        {
+            procTime = 1s;
+        }
+        toc: Txc;
+}
+\end{lstlisting}
+
+Here \g{tic} gets \g{procTime = 1s}, while \g{toc} uses the default value of 10\,s.
+
+\subsubsection{Using parameters in C++}
+
+In the timer example the processing time was hardcoded (\g{simTime() + 10}). We should always avoid writing values directly in the C++ code:
+\begin{itemize}
+\item \g{Hard to modify}: we need to recompile every time, so it is hard to use that value as a factor of the simulation study.
+\item \g{Hidden default values}: a user cannot know the value without reading the code.
+\end{itemize}
+
+The value of a parameter is read with the member function \g{par(name)}:
+
+\begin{lstlisting}
+void Txc::handleMessage(cMessage* msg) {
+    if (msg->isName("tictocMsg")) {
+        simtime_t time = par("procTime");
+        scheduleAt(simTime() + time, beep_);
+        tictocMsg_ = msg;
+    }
+    else if (msg->isSelfMessage())
+        send(tictocMsg_, "out");
+}
+\end{lstlisting}
+
+\subsubsection{Representation of simulation time}
+
+Simulation time has type \g{simtime\_t}, which by default is a typedef of the \g{SimTime} class. This class stores the time in a 64-bit integer, using a decimal fixed-point representation. The resolution is controlled by a global configuration variable, the \s{scale exponent}: the default is the picosecond, and it can be changed once with \g{setScaleExp()}.
+
+Simulation time cannot be negative, but \g{simtime\_t} can represent negative numbers, because they often appear while evaluating arithmetic expressions.
+
+\begin{remark}
+There is no implicit conversion from \g{simtime\_t} to \g{double}, since a 64-bit integer does not fit in the 52-bit mantissa of a double. To convert we must call the \g{dbl()} method explicitly.
+\end{remark}
+
+\subsubsection{Class hierarchy}
+
+Including \g{<omnetpp.h>} gives access to all the classes of the simulation library. Most objects derive from \g{cObject}, which defines several virtual member functions that subclasses inherit or redefine (e.g., \g{getName()}). The library also provides containers such as \g{cArray} and \g{cQueue}, which can store messages (e.g., to implement a queue at a network interface). They have member functions and iterators, like the STL.
+
+\subsection{Random numbers}
+
+OMNeT++ provides several random number generators. The default one is the \g{Mersenne Twister}. We do not need to implement random variate generation (inverse transform, convolution, \dots) as in Lessons 02 and 03: there are ready-made functions for the most common distributions, such as \g{uniform()}, \g{exponential()} and \g{normal()}. We still have to provide the seeds, but we do not have to worry about choosing ones that give a full period.
+
+Random numbers can be generated from C++:
+
+\begin{lstlisting}
+void Txc::handleMessage(cMessage* msg) {
+    if (msg->isName("tictocMsg")) {
+        double time = uniform(0,10);
+        scheduleAt(simTime() + time, beep_);
+        tictocMsg_ = msg;
+    }
+    ...
+}
+\end{lstlisting}
+
+This works, but it has the same problems of hardcoded parameters: the distribution and its bounds are fixed in the code. It is better to write the distribution in NED and keep reading the parameter with \g{par()}:
+
+\begin{lstlisting}
+network Tictoc {
+    submodules:
+        tic: Txc {
+            procTime = uniform(0s,10s);
+        }
+        [...]
+}
+\end{lstlisting}
+
+The C++ code is the same of the previous section. A distribution can also be used as default value in the NED file of the module:
+
+\begin{lstlisting}
+double procTime @unit(s) = default(uniform(0s,10s));
+\end{lstlisting}
+
+\begin{remark}
+Written in this way, the value of \g{procTime} is set only once. Consecutive calls of \g{par()} on that parameter always return the same value: the processing time is random, but it is the same for the whole run.
+\end{remark}
+
+\subsection{Text-based output}
+
+There are two ways to print text.
+\begin{itemize}
+\item \g{Classic C++ approach}: \g{cout}, or writing to a file with the \g{fstream} library. It may lead to inefficient execution.
+\item \g{Built-in approach}: the \g{EV} output stream. It does not print to standard output and it has several log levels.
+\end{itemize}
+
+Text output can be used to record metrics, but also for debugging and verification. Where the \g{EV} stream ends up depends on how the simulation is run: in GUI mode the log is written in a dedicated area of the main window, in command-line mode it is not displayed anywhere.
+
+The log levels, from the most to the least severe, are \g{EV\_FATAL}, \g{EV\_ERROR}, \g{EV\_WARN}, \g{EV\_INFO}, \g{EV\_DETAIL}, \g{EV\_DEBUG} and \g{EV\_TRACE}. With them it is easy to filter the output, depending on what we want to observe in a specific run. For example, \g{EV\_FATAL} is for unrecoverable errors (those that prevent the module from continuing its operation), while \g{EV\_TRACE} is for messages that help following the flow of the simulation, such as entering or leaving a function.
+
+\subsection{Collecting metrics: the signal mechanism}
+
+The output of the system is observed through \g{signals}. A signal can be seen as a container for the values assumed by a certain metric during the simulation. The idea is:
+\begin{itemize}
+\item we declare a signal in the NED file of a module, associated with a metric (KPI);
+\item in the C++ code, every time we have a new sample of the metric, we \s{emit} it, i.e., we write the value into the signal;
+\item a \g{recorder} attached to the signal decides what is saved at the end of the simulation.
+\end{itemize}
+
+The recorder can produce:
+\begin{itemize}
+\item a \g{scalar}: a single value such as the average, the sum or the count;
+\item a \g{histogram}: ranges and bins, to produce a PDF;
+\item a \g{vector}: a time series with all the values assumed by the metric over time.
+\end{itemize}
+
+In this way the C++ code only produces the samples, and what to do with them is decided in the NED file. The alternative is to record statistics directly with the simulation library (e.g., using or deriving the \g{cStatistic} class), but then the result recording is hardcoded in the modules.
+
+\subsubsection{How to use signals}
+
+\begin{enumerate}
+\item Define a signal and a statistic in the NED file of the module:
+\begin{lstlisting}
+parameters:
+    @signal[delay](type=long);
+    @statistic[delayStat](source=delay;record=mean;);
+\end{lstlisting}
+A statistic records the data coming from the signal named in \g{source}. A statistic can have more than one recorder, e.g., \g{record=mean,sum,count}.
+\item Declare a variable of type \g{simsignal\_t} in the class definition:
+\begin{lstlisting}
+private:
+    simsignal_t delaySignal_;
+\end{lstlisting}
+\item Register the signal with \g{registerSignal()}, typically in \g{initialize()}:
+\begin{lstlisting}
+delaySignal_ = registerSignal("delay");
+\end{lstlisting}
+The string must be the signal name written in the NED file. The function returns the ID of the signal, which is used to emit values.
+\item Write a value into the signal with \g{emit()}, typically inside an event handler such as \g{handleMessage()}:
+\begin{lstlisting}
+emit(delaySignal_, value);
+\end{lstlisting}
+\end{enumerate}
+
+\begin{example}
+We want to measure the \s{response time} (round-trip time) of a request. The module:
+\begin{enumerate}
+\item sends the request and saves the current simulation time in a variable $t_s$;
+\item when the response is received, reads the simulation time $t_r$;
+\item emits the value $t_r - t_s$.
+\end{enumerate}
+\end{example}
+
+\subsubsection{Scalar and vector metrics}
+
+With \g{record=mean} all the emitted samples $t_r - t_s$ are summarized in a single number. \g{Scalar} metrics are a synthesis of the values assumed by a metric during the whole simulation. They are useful to study the steady-state behavior of a system (e.g., an average delay) or cumulative values (e.g., the number of sent messages). They are less useful to monitor how the system behaves over time.
+
+With \g{record=vector} each emitted value is stored together with its emission time, so we get the pairs $(t_1, v_1), (t_2, v_2), \dots, (t_n, v_n)$. They can be plotted with the time on the x-axis to observe the evolution of the system. \g{Vector} metrics are very useful to spot bugs or weird behaviors.
+
+\begin{remark}
+Vectors use a lot of memory. It may be convenient to disable them after the debugging/verification phase.
+\end{remark}
+
+\subsection{Defining simulation scenarios (INI)}
+
+\subsubsection{Configuration files}
+
+The \g{INI} files assign the actual parameters of a simulation. They overwrite the values assigned in the NED files, and they also contain the parameters of the simulation itself.
+
+\begin{lstlisting}
+[General]
+network = Tictoc
+sim-time-limit = 100s
+
+[Config Test1]
+description = "first TicToc campaign"
+Tictoc.t*c.procTime = 50ms
+
+[Config specificTest]
+extends = Test1
+sim-time-limit = 5s
+\end{lstlisting}
+
+An INI file is organized in multiple \g{configurations}:
+\begin{itemize}
+\item The \g{General} configuration comes first. Its values are common to all the configurations of the file.
+\item Each \g{Config} section inherits the parameters of \g{General} and can overwrite them.
+\item With the keyword \g{extends} a configuration inherits from any other configuration, so the file can be organized hierarchically. Here \g{specificTest} has the parameters of \g{Test1}, but lasts 5\,s.
+\end{itemize}
+
+Module parameters are identified with the dotted notation, starting from the top-level module (the network, \g{Tictoc} here). Wildcards are allowed: \g{t*c} matches both \g{tic} and \g{toc}.
+
+\subsubsection{Parameters and factors}
+
+Once the model is implemented, we define the simulation scenarios in the INI file, without touching the topology or the behavior of the modules. We have to define:
+\begin{itemize}
+\item \g{Parameters}: values assigned to the module parameters defined in the NED files.
+\item \g{Factors}: the parameters whose different values we want to explore during the simulation campaign.
+\end{itemize}
+
+First we decide which characteristics of the system we want to explore (the factors), then which values they assume. There are two ways to write this:
+\begin{enumerate}
+\item One \g{Config} section for each value of a factor. With more than one factor this does not scale, because we need one section for every combination of values.
+\item A set of values for each factor:
+\begin{lstlisting}
+**.delay      = ${1, 2, 5, 10}
+**.packetSize = ${50, 100}
+\end{lstlisting}
+\end{enumerate}
+In the second case OMNeT++ automatically computes the Cartesian product of all the sets. Here we get $4 \times 2 = 8$ scenarios, each one called \g{run}.
+
+\begin{example}
+With
+\begin{lstlisting}
+*.tic.procTime = ${1, 10}s
+*.toc.procTime = ${1, 10}s
+\end{lstlisting}
+we get $2 \times 2 = 4$ runs, numbered from 0 to 3. Each run produces its own statistics (e.g., the average delay), as defined in the NED file, and we can easily compare them.
+\end{example}
+
+\subsubsection{Repetitions}
+
+If the model uses random inputs, a single run per scenario is not enough to produce statistically sound results: the result of one run is just one sample. We need several \g{repetitions} of the same scenario, each one with a different RNG seed, in order to obtain independent samples.
+
+\begin{lstlisting}
+repeat = 10
+seed-set = ${repetition}
+*.tic.procTime = ${1, 10}s
+*.toc.procTime = ${1, 10}s
+\end{lstlisting}
+
+Now each of the 4 scenarios is repeated 10 times, for a total of 40 runs: runs 0--9 for the first scenario, 10--19 for the second, and so on. For each scenario we can then average the results of the 10 independent repetitions and also plot the confidence interval.
+
+By default each run uses its run ID as seed ($0, 1, \dots, 39$). For a fairer comparison it is better that the $i$-th repetition of every scenario uses the same seed. This is what \lstinline|seed-set = ${repetition}| does: the seeds become $0, \dots, 9$ in every scenario, so the scenarios are compared under the same random inputs.
+
+\subsubsection{General simulation parameters}
+
+These parameters are always available, whatever network we simulate.
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Parameter & Meaning \\
+\midrule
+\g{sim-time-limit} & duration of the simulation \\
+\g{warmup-period} & warm-up period \\
+\g{repeat} & number of repetitions \\
+\g{seed-set} & seed of the RNG \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection{Handling output files}
+
+Scalars are saved in \g{.sca} files and vectors in \g{.vec} files. Their location is set by two parameters, whose default values are:
+
+\begin{lstlisting}
+output-scalar-file = ${resultdir}/${configname}-${runnumber}.sca
+output-vector-file = ${resultdir}/${configname}-${runnumber}.vec
+\end{lstlisting}
+
+With these names it is hard to link an output file to its scenario, because the run number says nothing about the values of the factors. To solve this we can give names to the iteration variables:
+
+\begin{lstlisting}
+**.tic.delay = ${dtic=1,10}
+**.toc.delay = ${dtoc=1,10}
+\end{lstlisting}
+
+and then include them in the names of the output files:
+
+\begin{lstlisting}
+output-scalar-file = ${resultdir}/${configname}/${iterationvars}-${repetition}.sca
+output-vector-file = ${resultdir}/${configname}/${iterationvars}-${repetition}.vec
+\end{lstlisting}
+
+\begin{remark}
+If we forget \lstinline|${repetition}|, all the repetitions of the same combination of iteration variables are written to the same output file, overwriting each other.
+\end{remark}
